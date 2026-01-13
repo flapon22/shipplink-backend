@@ -1,0 +1,23 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debugger: FastApi",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "uvicorn",
+            "args": [
+                "app.main:app",
+                "--reload"
+            ],
+            "jinja": false,
+            "envFile": "${workspaceFolder}/.env"
+        },
+        {
+            "type": "debugpy",
+            "request": "launch",
+            "name": "Debug test.py",
+            "program": "${workspaceFolder}/test.py"
+        }
+    ]
+}

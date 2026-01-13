@@ -1,0 +1,220 @@
+services:
+  # Web Docker para la aplicación
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        UV_NO_DEV: "0"
+    container_name: fastapi_app
+    command:
+      - fastapi
+      - run
+      - --reload
+      - "app/main.py"
+    ports:
+      - "8000:8000"
+
+    # Include development dependencies when working locally
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-admin}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-test_db}
+      - REDIS_URL=redis://redis:6379/${REDIS_DB:-0}
+      - CELERY_BROKER_URL=redis://redis:6379/${CELERY_BROKER_DB:-8}
+      - CELERY_RESULT_BACKEND=redis://redis:6379/${CELERY_RESULT_DB:-9}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - WATCHFILES_FORCE_POLLING=true
+      - DEBUG=${DEBUG:-1}
+      - UV_NO_DEV=0
+    env_file:
+      - .env
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+    networks:
+      - app-network
+
+    develop:
+      # Create a `watch` configuration to update the app
+      # https://docs.docker.com/compose/file-watch/#compose-watch-versus-bind-mounts
+      watch:
+        # Sync the working directory with the `/app` directory in the container
+        - action: sync
+          path: .
+          target: /app
+          # Exclude the project virtual environment — it could be for a
+          # different platform in the container
+          ignore:
+            - .venv/
+
+        # Rebuild the image if dependencies change by checking uv.lock
+        - action: rebuild
+          path: ./uv.lock
+
+  # PostgreSQL para la base de datos
+  postgres:
+    image: postgres:16-alpine
+    container_name: fastapi_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: ${POSTGRES_DB:-test_db}
+    env_file:
+      - .env
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-admin} -d ${POSTGRES_DB:-test_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - app-network
+
+
+  # Redis para cache y Celery
+  redis:
+    image: redis:7-alpine
+    container_name: fastapi_redis
+    command: redis-server --appendonly yes
+    environment:
+      - REDIS_URL=redis://redis:6379/${REDIS_DB:-0}
+    env_file:
+      - .env
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+
+
+  # --- Servicio Celery Worker ---
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        UV_NO_DEV: "0"
+    container_name: fastapi_worker
+    # Ajusta 'app.worker.celery_app' a donde tengas tu instancia de Celery  celery -A app.worker.tasks worker --loglevel=info
+    command: >
+      sh -lc "uv run watchmedo auto-restart -d /app -p '*.py;*.html;*.jinja;*.mjml' --
+      uv run celery -A app.worker.tasks worker -E --loglevel=info"
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - WATCHFILES_FORCE_POLLING=true
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-admin}:${POSTGRES_PASSWORD:-password}@postgres:5432/${POSTGRES_DB:-test_db}
+      - REDIS_URL=redis://redis:6379/${REDIS_DB:-0}
+      - CELERY_BROKER_URL=redis://redis:6379/${CELERY_BROKER_DB:-8}
+      - CELERY_RESULT_BACKEND=redis://redis:6379/${CELERY_RESULT_DB:-9}
+    depends_on:
+      - redis
+      - postgres
+    networks:
+      - app-network
+    develop:
+      watch:
+        - action: sync
+          path: .
+          target: /app
+          ignore:
+            - .venv/
+        - action: rebuild
+          path: ./uv.lock
+
+
+  # Flower para monitoreo de Celery (opcional)
+  flower:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fastapi_flower
+    command: >
+      uv run celery
+      -A app.worker.tasks flower
+    env_file:
+      - .env
+    depends_on:
+      - redis
+      - worker
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/${CELERY_BROKER_DB:-8}
+      - FLOWER_PORT=5555
+    ports:
+      - "5555:5555"
+    networks:
+      - app-network
+
+
+# PGAdmin para gestión de base de datos (opcional)
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: fastapi_pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@admin.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
+    env_file:
+      - .env
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    ports:
+      - "5050:80"
+    networks:
+      - app-network
+
+
+  # Redis Commander (opcional)
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: fastapi_redis_commander
+    environment:
+      - REDIS_HOSTS=local:redis:6379
+    ports:
+      - "8081:8081"
+    networks:
+      - app-network
+
+  
+  # mailpit for testing emails (optional)
+  mailpit:
+    image: axllent/mailpit:edge
+    container_name: mailpit
+    restart: unless-stopped
+    volumes:
+      - mailpit_data:/data
+    ports:
+      - 8025:8025 # Web UI
+      - 1025:1025 # SMTP
+    environment:
+      MP_MAX_MESSAGES: 5000
+      MP_DATABASE: /data/mailpit.db
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    networks:
+      - app-network
+
+volumes:
+  postgres_data:
+  redis_data:
+  pgadmin_data:
+  mailpit_data:
+
+networks:
+  app-network:
+    driver: bridge
